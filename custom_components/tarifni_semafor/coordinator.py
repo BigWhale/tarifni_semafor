@@ -1,14 +1,15 @@
 import logging
 from typing import Self, Any
 
-import aiohttp
-
 from datetime import datetime, timedelta
 from urllib.parse import quote
 
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.helpers.event import async_call_later
+
+from .tls import build_ssl_context
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -34,6 +35,8 @@ class TarifniSemaforCoordinator(DataUpdateCoordinator):
             name="Tarifni Semafor Coordinator",
             update_interval=UPDATE_INTERVAL,
         )
+        # www.uro.si needs extra CA certs, see tls.py. Built lazily in an executor.
+        self._ssl_context = None
 
     async def _async_update_data(self: Self):
         """Fetch data from the Tarifni Semafor API."""
@@ -45,17 +48,23 @@ class TarifniSemaforCoordinator(DataUpdateCoordinator):
             url_with_timestamp = f"{API_URL}?timestamp={encoded_timestamp}"
             _LOGGER.debug(f"Fetching from: {url_with_timestamp}")
 
-            async with aiohttp.ClientSession() as session:
-                async with session.get(url_with_timestamp, timeout=10) as response:
-                    if response.status != 200:
-                        _LOGGER.debug(f"API Response: {response.status}")
-                        raise UpdateFailed(f"API returned HTTP {response.status}")
-                    data = await response.json()
-                    _LOGGER.debug("API Response is JSON, party on.")
+            if self._ssl_context is None:
+                self._ssl_context = await self.hass.async_add_executor_job(
+                    build_ssl_context
+                )
+            session = async_get_clientsession(self.hass)
+            async with session.get(
+                url_with_timestamp, timeout=10, ssl=self._ssl_context
+            ) as response:
+                if response.status != 200:
+                    _LOGGER.debug(f"API Response: {response.status}")
+                    raise UpdateFailed(f"API returned HTTP {response.status}")
+                data = await response.json()
+                _LOGGER.debug("API Response is JSON, party on.")
 
-                    self._schedule_next_refresh(data)
+                self._schedule_next_refresh(data)
 
-                    return data
+                return data
         except Exception as err:
             _LOGGER.debug(f"API Err: {err}")
             raise UpdateFailed(f"Error fetching data: {err}")
